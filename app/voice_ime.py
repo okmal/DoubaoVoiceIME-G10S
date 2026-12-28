@@ -1132,11 +1132,12 @@ class Mic:
 
 
 class G10VirtualMic:
-    """把加了混响的 G10S PCM 写入 VB-Cable 输入，供 K歌/录音软件当麦克风用。"""
+    """把加了混响的 G10S PCM 实时回放至扬声器，并写入 VB-Cable 供 K歌软件使用。"""
 
     def __init__(self):
         self.stream = None
         self.dev = None
+        self.speaker = None
 
     def open(self):
         import sounddevice as sd
@@ -1144,47 +1145,61 @@ class G10VirtualMic:
             if self.stream.active:
                 return True
             self.close()
-        idx = None
-        name = ""
+        cands = []
         for i, d in enumerate(sd.query_devices()):
             low = str(d.get("name", "")).lower()
             if d.get("max_output_channels", 0) > 0 and "cable input" in low:
-                idx, name = i, d["name"]
-                break
-        if idx is None:
+                # 优先双声道 48 kHz 的常用默认线缆，避免挑到 16ch 变体
+                score = (0 if d.get("max_output_channels", 0) <= 2 else 1,
+                         0 if abs(d.get("default_samplerate", 0) - 48000) < 100 else 1)
+                cands.append((score, i, d["name"]))
+        if not cands:
             log("g10 vmic: CABLE Input device not found")
             return False
+        cands.sort()
+        _, idx, name = cands[0]
         try:
             st = sd.RawOutputStream(samplerate=16000, channels=1, dtype="int16",
-                                    device=idx, blocksize=1024)
+                                    device=idx, blocksize=512)
             st.start()
             self.stream, self.dev = st, name
-            log(f"g10 vmic opened: {name} idx={idx}")
-            return True
+            log(f"g10 vmic opened: {name} idx={idx} sr={st.samplerate}")
         except Exception:
             log("g10 vmic open error " + traceback.format_exc().replace("\n", " | "))
-            return False
+        try:
+            sp = sd.RawOutputStream(samplerate=16000, channels=1, dtype="int16",
+                                    device=None, blocksize=512)
+            sp.start()
+            self.speaker = sp
+            log(f"g10 monitor opened: {sd.query_devices(None, 'output')['name']}")
+        except Exception:
+            log("g10 monitor open error " + traceback.format_exc().replace("\n", " | "))
+        return self.stream is not None or self.speaker is not None
 
     def write(self, pcm):
-        st = self.stream
-        if st is None or not pcm:
+        if not pcm:
             return
-        try:
-            st.write(pcm, blocking=False)
-        except Exception:
-            pass
+        for st in (self.speaker, self.stream):
+            if st is None:
+                continue
+            try:
+                st.write(pcm, blocking=True)
+            except Exception:
+                pass
 
     def close(self):
-        st = self.stream
-        self.stream = None
-        self.dev = None
-        if st is not None:
+        for label, st in (("monitor", self.speaker), ("vmic", self.stream)):
+            if st is None:
+                continue
             try:
                 st.stop()
                 st.close()
             except Exception:
                 pass
-            log("g10 vmic closed")
+            log(f"g10 {label} closed")
+        self.stream = None
+        self.dev = None
+        self.speaker = None
 
 
 def _reset_portaudio(sd):
@@ -3274,6 +3289,7 @@ class Tray:
     ID_SMART = 1007
     ID_SET_SMART_HOTKEY = 1008
     ID_FLOAT = 1009
+    ID_G10_REVERB = 1010
 
     def __init__(self, app):
         self.app = app
@@ -3416,6 +3432,9 @@ class Tray:
         user32.AppendMenuW(hmenu, mic, self.ID_MIC_ALWAYS, "麦克风预热")
         flt = MF_STRING | (MF_CHECKED if self.app.float_visible else 0)
         user32.AppendMenuW(hmenu, flt, self.ID_FLOAT, "显示悬浮按钮")
+        if self.app.g10_direct:
+            rv = MF_STRING | (MF_CHECKED if self.app.g10_reverb else 0)
+            user32.AppendMenuW(hmenu, rv, self.ID_G10_REVERB, "G10S 回响耳返")
         if SMART_AVAILABLE:
             smart = MF_STRING | (MF_CHECKED if self.app.smart_text else 0)
             user32.AppendMenuW(hmenu, smart, self.ID_SMART, "智能文字整理")
@@ -3445,6 +3464,8 @@ class Tray:
             self.app.toggle_mic_mode()
         elif cmd == self.ID_FLOAT:
             self.app.toggle_float()
+        elif cmd == self.ID_G10_REVERB:
+            self.app.toggle_g10_reverb()
         elif cmd == self.ID_SMART:
             self.app.toggle_smart_text()
         elif cmd == self.ID_OPEN_LOG:
@@ -5115,6 +5136,7 @@ class App:
         except (TypeError, ValueError):
             self.g10_reverb_wet = 0.45
         self.g10_vmic = None
+        self.g10_reverb_engine = None
         sel = cfg.get("mic_device")
         self.mic_sel = sel if isinstance(sel, dict) and sel.get("name") else None
         if self.g10_direct:
@@ -5708,25 +5730,46 @@ class App:
     def warmup_async(self):
         threading.Thread(target=self._warm_engine, daemon=True).start()
 
+    def _sync_g10_reverb(self):
+        if self.g10_reverb:
+            if self.g10_reverb_engine is None:
+                self.g10_reverb_engine = g10_voice.Reverb(self.g10_reverb_wet)
+            if self.g10_vmic is None:
+                self.g10_vmic = G10VirtualMic()
+        else:
+            if self.g10_vmic is not None:
+                self.g10_vmic.close()
+            self.g10_vmic = None
+            self.g10_reverb_engine = None
+
+    def toggle_g10_reverb(self):
+        if not self.g10_direct or g10_voice is None:
+            return False
+        self.g10_reverb = not self.g10_reverb
+        self._sync_g10_reverb()
+        self._save_option(g10_reverb=self.g10_reverb)
+        log(f"g10 reverb monitor={'on' if self.g10_reverb else 'off'}")
+        self.set_ui("done", "G10S 回响耳返已" + ("开启" if self.g10_reverb else "关闭"),
+                    auto_hide=1800)
+        return True
+
     def start_g10_bridge(self):
         """G10S 直连：拉起无窗口子进程读 BLE 语音，PCM 直接送入识别器。"""
         if not self.g10_direct or g10_voice is None or self.g10_bridge is not None:
             return
         hk = self.hotkey
-        reverb = (g10_voice.Reverb(self.g10_reverb_wet)
-                  if self.g10_reverb else None)
-        vmic = G10VirtualMic() if self.g10_reverb else None
-        self.g10_vmic = vmic
+        self._sync_g10_reverb()
 
         def on_pcm(pcm):
             self.mic.push_pcm(pcm)
-            if vmic is not None:
+            vmic, reverb = self.g10_vmic, self.g10_reverb_engine
+            if vmic is not None and reverb is not None:
                 vmic.write(reverb.process(pcm))
 
         def on_start():
             log("g10 voice key down")
-            if vmic is not None:
-                vmic.open()
+            if self.g10_vmic is not None:
+                self.g10_vmic.open()
             # 捕获模式下同样送入 BROWSER_SEARCH，用户按 G10S 语音键即可重新绑定搜索键
             hk._handle_input("BROWSER_SEARCH", True, True)
 
@@ -5735,7 +5778,8 @@ class App:
             # 旧 VB-Cable 链路松开后仍会送入约 120ms 静音，帮助本地 SDK 的 VAD 判定尾音
             if self.session is not None:
                 self.mic.push_pcm(b"\x00\x00" * 1920)
-            if vmic is not None:
+            vmic, reverb = self.g10_vmic, self.g10_reverb_engine
+            if vmic is not None and reverb is not None:
                 def flush_tail():
                     try:
                         tail = reverb.tail(0.9)
@@ -6396,7 +6440,8 @@ def main():
         f"config={CONFIG_PATH} autostart={autostart_enabled()} "
         f"engine={app.engine_kind} voice_mode={app.voice_mode} punctuation={app.punctuation} "
         f"paragraph={app.paragraph_mode} zh_space={app.zh_space} mic={app.mic.device} "
-        f"g10_direct={app.g10_direct} proxy={api_common.proxy_url() or 'off'}")
+        f"g10_direct={app.g10_direct} reverb={app.g10_reverb} "
+        f"proxy={api_common.proxy_url() or 'off'}")
     refresh_autostart()
     app.warmup_async()
 

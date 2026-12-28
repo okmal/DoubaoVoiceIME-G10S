@@ -201,7 +201,7 @@ THIRD_PARTY_NOTICES.md  第三方组件许可
 * `g10_direct` 开启后主程序会派生一个无窗口的 `--g10-bridge` 子进程（同一个 exe，WinRT 异步 GATT 需在主线程运行），通过本机回环把解码后的 PCM 送给主程序；搜索键事件会被吞掉以防弹出 Windows 搜索面板。
 * 在设置窗口点「更改…」后按 G10S 语音键，可把热键在搜索键与其他按键之间自由切换。
 * `g10_address` 可指定 G10S 的 BLE 地址（十六进制整数，默认自动匹配已配对设备）；`g10_gain_db` 默认 0 dB，如麦克风离嘴较远、音量偏小可适当增大。
-* 可选玩乐模式：`"g10_reverb": true` 会给解码后的 PCM 叠加多抽头回声/混响，并写入 VB-Cable 的 `CABLE Input` 虚拟麦（松开后继续吐出约 0.9 秒尾音），这样可以打开 K歌/录音软件选择「CABLE Output」当麦克风听到回响效果；正常语音识别链路不受影响。`g10_reverb_wet` 控制混响湿度（0~1，默认 0.45）。
+* 可选回响耳返：`"g10_reverb": true` 会给解码后的 PCM 叠加多抽头回声/混响（松开后继续吐出约 0.9 秒尾音），**直接实时播放到电脑默认扬声器**，按住 G10S 语音键就能像拿 KTV 麦克风一样听到自己的回响；同时也会写入 VB-Cable 的 `CABLE Input`，K歌/录音软件可选「CABLE Output」当麦克风。托盘菜单新增「G10S 回响耳返」可随时开关，无需重启。正常语音识别仍用无混响的原始 PCM，不受影响。`g10_reverb_wet` 控制混响湿度（0~1，默认 0.45）。建议戴耳机或调低音量，避免扬声器声音被遥控器麦克风拾取产生啸叫。
 * 协议与解码器移植自 MIT 许可的 [yizhixiaoheigou/10RemoteHub](https://github.com/yizhixiaoheigou/10RemoteHub)（`codec-adpcm` 与 ATV Voice 状态机），未使用其 G.722.1 解码器，因为 G10S 实测走 16 kHz IMA-ADPCM。
 
 ## 致谢
