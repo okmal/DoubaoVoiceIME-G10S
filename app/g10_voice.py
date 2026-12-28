@@ -53,6 +53,56 @@ def _dbg(msg):
         print("g10dbg " + str(msg), flush=True)
 
 
+class Reverb:
+    """轻量多抽头回声/混响（16 kHz int16 PCM），给 G10S 语音加 K 歌回响玩。"""
+
+    def __init__(self, wet=0.45):
+        self.wet = max(0.0, min(1.0, float(wet)))
+        # 60 / 110 / 170 / 240 / 320 ms @ 16 kHz
+        self.taps = ((960, 0.42), (1760, 0.30), (2720, 0.20),
+                     (3840, 0.13), (5120, 0.08))
+        self.buf = [0] * 6144
+        self.pos = 0
+        self.lp = 0.0
+
+    def process(self, pcm):
+        n = len(pcm) // 2
+        if not n:
+            return b""
+        src = struct.unpack("<%dh" % n, pcm[:n * 2])
+        out = bytearray(n * 2)
+        buf = self.buf
+        size = len(buf)
+        pos = self.pos
+        lp = self.lp
+        wet = self.wet
+        dry_gain = 1.0 - 0.35 * wet
+        taps = self.taps
+        for i, s in enumerate(src):
+            acc = 0.0
+            for d, g in taps:
+                acc += buf[(pos - d) % size] * g
+            acc = lp * 0.35 + acc * 0.65  # 一阶低通让尾音柔和
+            lp = acc
+            v = s * dry_gain + acc * wet
+            if v > 32767:
+                v = 32767
+            elif v < -32768:
+                v = -32768
+            iv = int(v)
+            out[i * 2] = iv & 0xFF
+            out[i * 2 + 1] = (iv >> 8) & 0xFF
+            buf[pos % size] = s
+            pos += 1
+        self.pos = pos % size
+        self.lp = lp
+        return bytes(out)
+
+    def tail(self, seconds=0.9):
+        """松开语音键后继续吐出混响尾音。"""
+        return self.process(b"\x00\x00" * int(16000 * seconds))
+
+
 def _parent_alive(pid):
     """Windows 下父进程退出后不会自动 reparent，用 SYNCHRONIZE 句柄检测。"""
     if not pid or sys.platform != "win32":

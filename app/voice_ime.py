@@ -1131,6 +1131,62 @@ class Mic:
             del self.pre[:]
 
 
+class G10VirtualMic:
+    """把加了混响的 G10S PCM 写入 VB-Cable 输入，供 K歌/录音软件当麦克风用。"""
+
+    def __init__(self):
+        self.stream = None
+        self.dev = None
+
+    def open(self):
+        import sounddevice as sd
+        if self.stream is not None:
+            if self.stream.active:
+                return True
+            self.close()
+        idx = None
+        name = ""
+        for i, d in enumerate(sd.query_devices()):
+            low = str(d.get("name", "")).lower()
+            if d.get("max_output_channels", 0) > 0 and "cable input" in low:
+                idx, name = i, d["name"]
+                break
+        if idx is None:
+            log("g10 vmic: CABLE Input device not found")
+            return False
+        try:
+            st = sd.RawOutputStream(samplerate=16000, channels=1, dtype="int16",
+                                    device=idx, blocksize=1024)
+            st.start()
+            self.stream, self.dev = st, name
+            log(f"g10 vmic opened: {name} idx={idx}")
+            return True
+        except Exception:
+            log("g10 vmic open error " + traceback.format_exc().replace("\n", " | "))
+            return False
+
+    def write(self, pcm):
+        st = self.stream
+        if st is None or not pcm:
+            return
+        try:
+            st.write(pcm, blocking=False)
+        except Exception:
+            pass
+
+    def close(self):
+        st = self.stream
+        self.stream = None
+        self.dev = None
+        if st is not None:
+            try:
+                st.stop()
+                st.close()
+            except Exception:
+                pass
+            log("g10 vmic closed")
+
+
 def _reset_portaudio(sd):
     try:
         sd._terminate()
@@ -5052,6 +5108,13 @@ class App:
         except (TypeError, ValueError):
             self.g10_gain_db = g10_voice.DEFAULT_GAIN_DB if g10_voice else 12.0
         self.g10_bridge = None
+        self.g10_reverb = self.g10_direct and cfg.get("g10_reverb") is True
+        rw = cfg.get("g10_reverb_wet")
+        try:
+            self.g10_reverb_wet = float(rw) if rw is not None else 0.45
+        except (TypeError, ValueError):
+            self.g10_reverb_wet = 0.45
+        self.g10_vmic = None
         sel = cfg.get("mic_device")
         self.mic_sel = sel if isinstance(sel, dict) and sel.get("name") else None
         if self.g10_direct:
@@ -5650,9 +5713,20 @@ class App:
         if not self.g10_direct or g10_voice is None or self.g10_bridge is not None:
             return
         hk = self.hotkey
+        reverb = (g10_voice.Reverb(self.g10_reverb_wet)
+                  if self.g10_reverb else None)
+        vmic = G10VirtualMic() if self.g10_reverb else None
+        self.g10_vmic = vmic
+
+        def on_pcm(pcm):
+            self.mic.push_pcm(pcm)
+            if vmic is not None:
+                vmic.write(reverb.process(pcm))
 
         def on_start():
             log("g10 voice key down")
+            if vmic is not None:
+                vmic.open()
             # 捕获模式下同样送入 BROWSER_SEARCH，用户按 G10S 语音键即可重新绑定搜索键
             hk._handle_input("BROWSER_SEARCH", True, True)
 
@@ -5661,14 +5735,25 @@ class App:
             # 旧 VB-Cable 链路松开后仍会送入约 120ms 静音，帮助本地 SDK 的 VAD 判定尾音
             if self.session is not None:
                 self.mic.push_pcm(b"\x00\x00" * 1920)
+            if vmic is not None:
+                def flush_tail():
+                    try:
+                        tail = reverb.tail(0.9)
+                        for i in range(0, len(tail), 512):
+                            vmic.write(tail[i:i + 512])
+                            time.sleep(0.032)
+                    finally:
+                        vmic.close()
+                threading.Thread(target=flush_tail, daemon=True).start()
             hk._handle_input("BROWSER_SEARCH", False, True)
 
         self.g10_bridge = g10_voice.G10BridgeClient(
-            on_pcm=self.mic.push_pcm, on_start=on_start, on_stop=on_stop,
+            on_pcm=on_pcm, on_start=on_start, on_stop=on_stop,
             log=log, address=self.g10_address, gain_db=self.g10_gain_db)
         self.g10_bridge.start()
         log(f"g10 direct enabled address={self.g10_bridge.address} "
-            f"gain={self.g10_gain_db:.1f}dB")
+            f"gain={self.g10_gain_db:.1f}dB reverb={self.g10_reverb} "
+            f"wet={self.g10_reverb_wet:.2f}")
 
     def start_session(self):
         with self.lock:
@@ -6362,6 +6447,8 @@ def main():
         pass
     finally:
         app.mic.close()
+        if app.g10_vmic is not None:
+            app.g10_vmic.close()
         if app.g10_bridge is not None:
             app.g10_bridge.stop()
 
